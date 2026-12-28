@@ -3,6 +3,29 @@
 All notable changes to this project are documented in this file, generated
 from the tagged release history.
 
+## [0.5.4] - 2026-12-28
+
+- Fix the connection dropping every few minutes. The gateway closes a client
+  that goes quiet, even while it is streaming telemetry, and the existing
+  heartbeat only fires on an idle socket, so it never pinged. The integration
+  now pings every 10 seconds, as the Renogy app does.
+- Stop creating entities for distribution box channels never enabled in the
+  Renogy app (e.g. "Automatic Switch 1"). Entities left over from an earlier
+  version show as unavailable and can be deleted.
+- RBC50D1S-G6: **Max charging current** is now a select of 10/20/30/40/50 A.
+  The charger reports it in hundredths of an amp, so it showed 5000 A and
+  entering 30 would have asked for 0.3 A. The old number entity is left
+  unavailable; update any automation that uses it. Note that no write to this
+  limit has been confirmed to take effect on the charger yet.
+- Max charging current is read-only on every other product, where the scale
+  isn't known.
+- Fill in the unit and device class for voltage and temperature readings where
+  Renogy leaves the unit blank (seen on batteries and the Shunt 300), plus the
+  shunt's battery current and state of charge. Home Assistant may ask what to
+  do with the older, unitless statistics.
+- RBC50D1S-G6: the vehicle input current no longer reads 1000x too high. Its
+  history will show a step.
+
 ## [0.5.3] - 2026-09-24
 
 - Harden write validation, ported from the sibling `renogy-gateway` core's
