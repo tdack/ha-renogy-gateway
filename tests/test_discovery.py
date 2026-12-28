@@ -13,6 +13,7 @@ from custom_components.renogy_gateway.api.discovery import (
     _apply_labels,
     _channel_labels,
     _drop_unused_channels,
+    _fallback_unit,
     _parse_ops,
 )
 from custom_components.renogy_gateway.api.labels import CURATED_OPTIONS
@@ -946,3 +947,39 @@ async def test_vehicle_input_current_is_milliamps() -> None:
     """Live read 54920 at 12.6 V / 692 W: mA, whatever the schema says."""
     field = await _dcdc_field("0010000C", "start_battery", "real_current")
     assert field.unit == "mA"
+
+
+@pytest.mark.parametrize(
+    ("path", "field_type", "unit"),
+    [
+        ("shunt.main_battery_voltage", 3, "V"),
+        ("ac_output.Output_Voltage", 3, "V"),
+        ("distribution_box.dc_voltage_1", 3, "V"),
+        ("shunt.battery1_temp", 3, "\u00b0C"),
+        ("distribution_box.temp_1.temperature", 3, "\u00b0C"),
+        ("shunt.main_battery_current", 3, "A"),
+        ("shunt.main_battery_soc", 3, "%"),
+        ("distribution_box.dc_voltage_count", 2, None),
+        ("bms.cell_voltage", 2, None),  # an int may be a count or mV
+        ("ac_output.Output_Current", 3, None),  # may be mA
+        ("temp_sensor.attempt", 3, None),
+    ],
+)
+def test_fallback_unit(path: str, field_type: int, unit: str | None) -> None:
+    """Fill in blank units only where the wire unit is known."""
+    assert _fallback_unit(path, field_type) == unit
+
+
+async def test_blank_schema_unit_is_filled_but_a_real_one_is_kept() -> None:
+    """A schema with no unit left battery voltages as bare numbers in HA."""
+    rtm = MagicMock()
+    rtm.rpc = AsyncMock(
+        return_value={
+            "sps": [
+                {"name": "voltage", "type": 3, "ops": [2, 4], "unit": ""},
+                {"name": "cell_voltage", "type": 3, "ops": [2, 4], "unit": "mV"},
+            ]
+        }
+    )
+    fields = await RenogyDiscovery(rtm)._get_fields("123", "battery", pid="RBT50LFP48S")
+    assert [f.unit for f in fields] == ["V", "mV"]

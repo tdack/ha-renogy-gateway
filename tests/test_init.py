@@ -49,7 +49,8 @@ async def test_device_with_no_fields_still_gets_registered(
 
     assert result is True
     device_registry = dr.async_get(hass)
-    entry = device_registry.async_get_device(identifiers={(DOMAIN, vision.did_str)})
+    entries = dr.async_entries_for_config_entry(device_registry, mock_config_entry.entry_id)
+    entry = next((e for e in entries if (DOMAIN, vision.did_str) in e.identifiers), None)
     assert entry is not None
     assert entry.name == "Vision"
     assert entry.sw_version == "V11.5.3"

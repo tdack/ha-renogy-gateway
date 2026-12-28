@@ -11,6 +11,7 @@ User-assigned channel labels are read from userdata_str.config (double-encoded J
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 from ..const import HIDE_LEAVES
@@ -128,6 +129,28 @@ _FIELD_FIXES_BY_PID: dict[str, dict[str, dict[str, Any]]] = {
         "start_battery.real_current": {"unit": "mA"},
     },
 }
+
+# Many schemas leave `unit` blank, which HA then shows as a bare number. Every
+# blank-unit float seen live is in volts or degrees C when its name ends this
+# way (captures/*.har: charger.charging_voltage 14.0, charger.temperature 20,
+# battery_temp_sensor.temp 25.0, inverter_state.Tempe_radiator 27.0). Floats
+# only: ints with these names can be counts (distribution_box.dc_voltage_count).
+# Currents are not guessed, because some devices report mA; the shunt's are
+# known (main_battery_current -0.511 and main_battery_soc 99.5, same captures,
+# and packages/core/src/registry.ts in the sibling repo).
+_BLANK_UNIT_RE = re.compile(r"(?:^|[_.])(?:(voltage)|temp(?:erature)?)(?:_?\d+)?$", re.IGNORECASE)
+_BLANK_UNIT_BY_PATH = {"shunt.main_battery_current": "A", "shunt.main_battery_soc": "%"}
+
+
+def _fallback_unit(path: str, field_type: int) -> str | None:
+    """Return the unit for a field whose schema leaves it blank, if known."""
+    if path in _BLANK_UNIT_BY_PATH:
+        return _BLANK_UNIT_BY_PATH[path]
+    match = _BLANK_UNIT_RE.search(path) if field_type == 3 else None
+    if not match:
+        return None
+    return "V" if match[1] else "\u00b0C"
+
 
 # Writable only on products whose wire scale is known (an entry above);
 # elsewhere a write could be 100x off. Mirrors NEEDS_KNOWN_SCALE in the
@@ -406,7 +429,7 @@ class RenogyDiscovery:
                 name=full_name,
                 field_type=field_type,
                 ops=ops,
-                unit=fix.get("unit") or sp_dict.get("unit") or None,
+                unit=fix.get("unit") or sp_dict.get("unit") or _fallback_unit(path, field_type),
                 min_value=_to_float(sp_dict.get("min")),
                 max_value=_to_float(sp_dict.get("max")),
                 options=options,
