@@ -3,6 +3,16 @@
 All notable changes to this project are documented in this file, generated
 from the tagged release history.
 
+## [0.5.5] - 2026-12-28
+
+- Fix the integration staying offline until reloaded when the connection
+  dropped again while it was reconnecting. It now checks the link is still up
+  before treating a reconnect as successful, and otherwise tries again.
+- An unexpected error while reconnecting no longer stops further attempts.
+- If the connection fails during startup, it is now closed before Home
+  Assistant retries, so the two attempts can't knock each other offline.
+  Timeouts during startup are now retried too.
+
 ## [0.5.4] - 2026-12-28
 
 - Fix the connection dropping every few minutes. The gateway closes a client
