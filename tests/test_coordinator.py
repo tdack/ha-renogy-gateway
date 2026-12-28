@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 
 from custom_components.renogy_gateway.api.models import FieldSpec, RenogyDevice
 from custom_components.renogy_gateway.coordinator import RenogyCoordinator
@@ -526,3 +526,99 @@ async def test_async_shutdown_does_not_schedule_reconnect(
     await asyncio.sleep(0)
 
     assert coordinator._reconnect_task is None
+
+
+def _fake_link(coordinator: RenogyCoordinator, drops: int) -> AsyncMock:
+    """Fake an RTM link that drops during discovery on its first `drops` connects."""
+    rtm = coordinator._rtm
+
+    async def connect() -> None:
+        rtm._connected = True
+
+    async def discover(_gateway_id: str) -> list[RenogyDevice]:
+        if rtm.connect.await_count <= drops:
+            rtm._connected = False  # what the reader does when the socket closes
+            rtm._on_unexpected_disconnect()
+        return []
+
+    rtm.connect = AsyncMock(side_effect=connect)
+    rtm.disconnect = AsyncMock()
+    coordinator._discovery.discover = AsyncMock(side_effect=discover)
+    coordinator._refresh_scenes = AsyncMock()
+    return rtm.connect
+
+
+async def test_link_lost_while_reconnecting_is_retried(
+    hass: HomeAssistant,
+    mock_config_entry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A drop during a reconnect can't schedule another one, and failed reads
+    are tolerated, so the loop used to report success on a dead link and stay
+    offline until a reload."""
+    mock_config_entry.add_to_hass(hass)
+    coordinator = RenogyCoordinator(hass, mock_config_entry)
+    availability_calls: list[bool] = []
+    coordinator.register_availability_callback(availability_calls.append)
+    connect = _fake_link(coordinator, drops=1)
+    monkeypatch.setattr("custom_components.renogy_gateway.coordinator.RTM_RECONNECT_DELAY_MIN", 0)
+
+    coordinator.schedule_reconnect()
+    await coordinator._reconnect_task
+
+    assert connect.await_count == 2
+    assert availability_calls == [False, True]
+    assert coordinator._rtm.connected
+    assert coordinator._reconnect_task is None
+
+
+async def test_unexpected_error_does_not_end_the_reconnect_loop(
+    hass: HomeAssistant,
+    mock_config_entry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unforeseen exception used to kill the task but leave it recorded as
+    running, which blocked every later reconnect."""
+    mock_config_entry.add_to_hass(hass)
+    coordinator = RenogyCoordinator(hass, mock_config_entry)
+    coordinator._rtm.disconnect = AsyncMock()
+    coordinator._connect_and_discover = AsyncMock(side_effect=[KeyError("sps"), None])
+    monkeypatch.setattr("custom_components.renogy_gateway.coordinator.RTM_RECONNECT_DELAY_MIN", 0)
+
+    coordinator.schedule_reconnect()
+    await coordinator._reconnect_task
+
+    assert coordinator._connect_and_discover.await_count == 2
+    assert coordinator._reconnect_task is None
+
+
+async def test_link_lost_during_setup_leaves_nothing_running(
+    hass: HomeAssistant,
+    mock_config_entry,
+) -> None:
+    """HA retries a failed setup with a new coordinator, so this one must let go
+    of its session: the gateway allows one per RTM did (PROTOCOL.md §4)."""
+    mock_config_entry.add_to_hass(hass)
+    coordinator = RenogyCoordinator(hass, mock_config_entry)
+    _fake_link(coordinator, drops=1)
+
+    with pytest.raises(ConfigEntryNotReady):
+        await coordinator.async_setup()
+
+    coordinator._rtm.disconnect.assert_awaited()
+    assert coordinator._reconnect_task is None or coordinator._reconnect_task.done()
+
+
+async def test_timeout_during_setup_is_retried_by_ha(
+    hass: HomeAssistant,
+    mock_config_entry,
+) -> None:
+    """Only ConfigEntryNotReady makes HA try again later."""
+    mock_config_entry.add_to_hass(hass)
+    coordinator = RenogyCoordinator(hass, mock_config_entry)
+    coordinator._rtm.disconnect = AsyncMock()
+    coordinator._connect_and_discover = AsyncMock(side_effect=TimeoutError)
+
+    with pytest.raises(ConfigEntryNotReady):
+        await coordinator.async_setup()
+    coordinator._rtm.disconnect.assert_awaited_once()

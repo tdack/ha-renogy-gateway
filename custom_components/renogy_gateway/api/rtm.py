@@ -69,6 +69,11 @@ class RenogyRTM:
     # Connection management
     # ------------------------------------------------------------------
 
+    @property
+    def connected(self) -> bool:
+        """Whether the link is up (False as soon as the reader ends)."""
+        return self._connected
+
     async def connect(self) -> None:
         """Open the WebSocket and send the connect frame (op-9).
 

@@ -177,8 +177,15 @@ class RenogyCoordinator:
             )
 
         try:
-            await self._connect_and_discover()
-        except (RenogyConnectionError, RenogyRTMError) as err:
+            try:
+                await self._connect_and_discover()
+            except BaseException:
+                # HA retries with a new coordinator. A link or reconnect loop
+                # left behind here would fight it: the gateway allows one
+                # session per RTM did.
+                await self.async_shutdown()
+                raise
+        except (RenogyConnectionError, RenogyRTMError, aiohttp.ClientError, TimeoutError) as err:
             raise ConfigEntryNotReady(f"Cannot connect to Renogy: {err}") from err
         except RenogyAuthError as err:
             from homeassistant.exceptions import ConfigEntryAuthFailed  # noqa: PLC0415
@@ -233,6 +240,11 @@ class RenogyCoordinator:
         _LOGGER.debug("Subscribed to %d fields", len(fields_to_subscribe))
 
         await self._refresh_scenes(gateway_id)
+
+        # Failed reads and subscribes are tolerated above, and a drop during a
+        # reconnect can't schedule another, so a dead link would pass unnoticed.
+        if not self._rtm.connected:
+            raise RenogyRTMError("RTM link lost during discovery")
 
     async def _refresh_scenes(self, gateway_id: str) -> None:
         """Fetch Manual + Auto scenes for the gateway (PROTOCOL.md §8.1).
@@ -482,5 +494,8 @@ class RenogyCoordinator:
                 TimeoutError,
             ):
                 _LOGGER.debug("RTM reconnect attempt failed")
-                delay = min(delay * 2, RTM_RECONNECT_DELAY_MAX)
+            except Exception:
+                # Never let the loop die: nothing else would restart it.
+                _LOGGER.exception("Unexpected error while reconnecting, will retry")
+            delay = min(delay * 2, RTM_RECONNECT_DELAY_MAX)
         self._reconnect_task = None
