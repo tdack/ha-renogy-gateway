@@ -43,8 +43,9 @@ class FieldSpec:
     options: list[dict] | None = None
     """Enum choices: [{key, value}] — the schema's own, else a curated fallback."""
     schema_option_keys: frozenset[str] | None = None
-    """Stringified keys of the options the *schema* declares (None if it declares
-    none). Write validation enforces membership of this set only; curated
+    """Stringified keys of the options the *schema* declares, or that a
+    per-product correction (_FIELD_FIXES_BY_PID) supplies in its place; None if
+    neither. Write validation enforces membership of this set only; curated
     fallback options are presentation, never a write gate — mirroring the
     sibling core's validateWrite, which enforces schema options only."""
     precision: int = 0

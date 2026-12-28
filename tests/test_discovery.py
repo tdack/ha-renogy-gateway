@@ -5,16 +5,20 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.renogy_gateway.api.discovery import (
     _SKIP_NAMESPACES,
     RenogyDiscovery,
     _apply_labels,
+    _channel_labels,
+    _drop_unused_channels,
     _parse_ops,
 )
 from custom_components.renogy_gateway.api.labels import CURATED_OPTIONS
 from custom_components.renogy_gateway.api.models import FieldSpec
 from custom_components.renogy_gateway.api.rtm import RenogyRTMError
+from custom_components.renogy_gateway.coordinator import _validate_write_value
 
 
 def _make_field(name: str, ops: int, field_type: int = 3) -> FieldSpec:
@@ -73,7 +77,7 @@ async def test_user_label_double_parse() -> None:
     rtm.read = AsyncMock(return_value=outer_str)
 
     discovery = RenogyDiscovery(rtm)
-    labels = await discovery._get_user_labels("123")
+    labels = _channel_labels(await discovery._get_channel_config("123"))
     assert labels == {"dc_10a_1": "Bedroom Light", "relay_3": "Cooling Fan"}
 
 
@@ -85,7 +89,7 @@ async def test_user_label_already_single_parsed() -> None:
     rtm.read = AsyncMock(return_value=inner_dict)
 
     discovery = RenogyDiscovery(rtm)
-    labels = await discovery._get_user_labels("123")
+    labels = _channel_labels(await discovery._get_channel_config("123"))
     assert labels == {"dc_10a_1": "Bedroom Light"}
 
 
@@ -105,7 +109,7 @@ async def test_user_label_real_capture_payload() -> None:
     rtm.read = AsyncMock(return_value=raw)
 
     discovery = RenogyDiscovery(rtm)
-    labels = await discovery._get_user_labels("123")
+    labels = _channel_labels(await discovery._get_channel_config("123"))
 
     assert labels == {"ai_1": "Front", "dc_10a_1": "Bedroom Light"}
     assert "ai_2" not in labels  # "--" placeholder == unset
@@ -117,7 +121,7 @@ async def test_user_label_parse_failure_returns_empty() -> None:
     rtm.read = AsyncMock(return_value="not json at all {{{{")
 
     discovery = RenogyDiscovery(rtm)
-    labels = await discovery._get_user_labels("123")
+    labels = _channel_labels(await discovery._get_channel_config("123"))
     assert labels == {}
 
 
@@ -859,3 +863,86 @@ async def test_get_model_dedupes_concurrent_calls_for_same_namespace() -> None:
     # A later call still hits the cache, not a fresh RPC.
     assert await discovery._get_model("shunt") == results[0]
     assert call_count == 1
+
+
+def _box_fields() -> list[FieldSpec]:
+    """Two relays (state + current), a tank reading and the inverter switch."""
+    specs = [
+        ("relay_1.state", 1, 7),
+        ("relay_1.current", 3, 6),
+        ("relay_3.state", 1, 7),
+        ("relay_3.current", 3, 6),
+        ("ai_1.ratio", 2, 6),
+        ("inverter_switch", 1, 7),
+    ]
+    return [
+        FieldSpec(sp=f"123/distribution_box.{name}", name=name, field_type=t, ops=ops)
+        for name, t, ops in specs
+    ]
+
+
+def test_relay_never_enabled_in_the_app_is_dropped() -> None:
+    """A relay can have a name but no channelEnable flag (read live
+    2026-12-28). The app hides it, and it is a control for a real relay, so
+    none of its fields may surface. Tanks and the inverter switch stay."""
+    config = {
+        "distribution_box.relay_1": {"name": "Automatic Switch 1", "tankUsage": 0},
+        "distribution_box.relay_3": {"name": "Cooling Fan", "channelEnable": True},
+    }
+    assert [f.name for f in _drop_unused_channels(_box_fields(), config)] == [
+        "relay_3.state",
+        "relay_3.current",
+        "ai_1.ratio",
+        "inverter_switch",
+    ]
+
+
+def test_all_channels_kept_when_none_configured_or_config_unreadable() -> None:
+    """An empty or tank-only config says nothing about the relays."""
+    tank_only = {"distribution_box.ai_1": {"name": "Front", "channelEnable": True}}
+    assert len(_drop_unused_channels(_box_fields(), {})) == 6
+    assert len(_drop_unused_channels(_box_fields(), tank_only)) == 6
+
+
+async def _dcdc_field(pid: str, namespace: str, name: str) -> FieldSpec:
+    rtm = MagicMock()
+    rtm.rpc = AsyncMock(
+        return_value={
+            "sps": [
+                {
+                    "name": name,
+                    "type": 3,
+                    "ops": [1, 2, 4, 5, 7],
+                    "unit": "安培",
+                    "min": -100000,
+                    "max": 1000000,
+                }
+            ]
+        }
+    )
+    return (await RenogyDiscovery(rtm)._get_fields("123", namespace, pid=pid))[0]
+
+
+async def test_max_current_only_offers_the_steps_the_charger_supports() -> None:
+    """The RBC50D1S-G6 limit is 0.01 A on the wire, so a plain 30 would ask
+    for 0.3 A. Only the manual's five steps may be written."""
+    field = await _dcdc_field("0010000C", "charger", "max_current")
+
+    assert field.writable is True
+    assert field.schema_option_keys == {"1000", "2000", "3000", "4000", "5000"}
+    _validate_write_value(field.sp, field, 3000)
+    for bad in (30, 3500, 0):
+        with pytest.raises(HomeAssistantError):
+            _validate_write_value(field.sp, field, bad)
+
+
+async def test_max_current_is_readonly_where_the_scale_is_unknown() -> None:
+    """No other product's wire scale is confirmed, so a write could be 100x off."""
+    field = await _dcdc_field("000E002E", "charger", "max_current")
+    assert field.writable is False
+
+
+async def test_vehicle_input_current_is_milliamps() -> None:
+    """Live read 54920 at 12.6 V / 692 W: mA, whatever the schema says."""
+    field = await _dcdc_field("0010000C", "start_battery", "real_current")
+    assert field.unit == "mA"

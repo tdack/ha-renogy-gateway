@@ -110,6 +110,30 @@ _FORCE_READONLY_LEAVES_BY_PID: dict[str, frozenset[str]] = {
     "000F003C": frozenset({"battery_type"}),
 }
 
+# Per-product schema corrections, as FieldSpec overrides. Mirrors
+# FIELD_SCALE_BY_PID in the sibling renogy-gateway repo's
+# packages/core/src/discovery.ts. RBC50D1S-G6 (pid 0010000C):
+#  - charger.max_current: the schema says amps, but the wire is 0.01 A. A live
+#    read on 2026-11-08 returned 5000 for the 50 A limit, and the unit's own
+#    history (maxCharAmp 49.78) agrees. The user manual (rev B5, section 6.3)
+#    allows only these five steps, so they are also the write gate: the schema
+#    bounds (-100000..1000000) guard nothing.
+#  - start_battery.real_current: the schema says A, but the wire is mA. Live
+#    read 2026-12-24: 54920 at 12.6 V with real_power 692 W.
+_FIELD_FIXES_BY_PID: dict[str, dict[str, dict[str, Any]]] = {
+    "0010000C": {
+        "charger.max_current": {
+            "options": [{"key": a * 100, "value": f"{a} A"} for a in (10, 20, 30, 40, 50)]
+        },
+        "start_battery.real_current": {"unit": "mA"},
+    },
+}
+
+# Writable only on products whose wire scale is known (an entry above);
+# elsewhere a write could be 100x off. Mirrors NEEDS_KNOWN_SCALE in the
+# sibling's packages/core/src/params.ts.
+_NEEDS_KNOWN_SCALE = frozenset({"charger.max_current"})
+
 
 def _is_force_readonly(namespace: str, leaf: str, pid: str = "") -> bool:
     """Return True if this (namespace, leaf) must be forced read-only.
@@ -252,11 +276,11 @@ class RenogyDiscovery:
             ns_fields = await self._get_fields(did_str, ns, pid)
             fields.extend(ns_fields)
 
-        # Fetch user-assigned channel labels if the device has userdata_str
+        # User-assigned channel names, and which channels are in use at all
         if "userdata_str" in namespaces:
-            label_map = await self._get_user_labels(did_str)
-            if label_map:
-                _apply_labels(fields, label_map)
+            config = await self._get_channel_config(did_str)
+            _apply_labels(fields, _channel_labels(config))
+            fields = _drop_unused_channels(fields, config)
 
         blacklist: frozenset[str] = frozenset()
         if "driving_mode" in namespaces:
@@ -363,9 +387,14 @@ class RenogyDiscovery:
         if _is_force_readonly(namespace, leaf, pid):
             ops &= ~1  # strip the write bit — a reading, not a setting
 
-        sp = f"{did_str}/{namespace}.{full_name}"
-        schema_options = sp_dict.get("options") or None
-        options = schema_options or CURATED_OPTIONS.get(f"{namespace}.{full_name}")
+        path = f"{namespace}.{full_name}"
+        fix = _FIELD_FIXES_BY_PID.get(pid, {}).get(path, {})
+        if path in _NEEDS_KNOWN_SCALE and not fix:
+            ops &= ~1
+
+        sp = f"{did_str}/{path}"
+        schema_options = fix.get("options") or sp_dict.get("options") or None
+        options = schema_options or CURATED_OPTIONS.get(path)
         schema_option_keys = (
             frozenset(str(o["key"]) for o in schema_options if isinstance(o, dict) and "key" in o)
             if schema_options
@@ -377,7 +406,7 @@ class RenogyDiscovery:
                 name=full_name,
                 field_type=field_type,
                 ops=ops,
-                unit=sp_dict.get("unit") or None,
+                unit=fix.get("unit") or sp_dict.get("unit") or None,
                 min_value=_to_float(sp_dict.get("min")),
                 max_value=_to_float(sp_dict.get("max")),
                 options=options,
@@ -435,8 +464,8 @@ class RenogyDiscovery:
     # Step 4: user-assigned channel labels
     # ------------------------------------------------------------------
 
-    async def _get_user_labels(self, did_str: str) -> dict[str, str]:
-        """Read userdata_str.config and return {channel_key: label}.
+    async def _get_channel_config(self, did_str: str) -> dict[str, dict]:
+        """Read userdata_str.config and return {"<namespace>.<channel>": config}.
 
         The RTM response data is a JSON-encoded string (sometimes
         double-encoded — parse up to twice). Confirmed shape via a real
@@ -446,8 +475,7 @@ class RenogyDiscovery:
         "channelEnable": true, "controlMode": 0, "icon": "...", ...}, ...}`
         — namespace-qualified keys, object values with a `name` field, NOT
         bare `{"dc_10a_1": "Bedroom Light"}` as PROTOCOL.md's prose
-        description implied. An unset name reads back as the placeholder
-        "--", not absent.
+        description implied. Returns {} if it can't be read.
         """
         sp = f"{did_str}/userdata_str.config"
         try:
@@ -466,23 +494,12 @@ class RenogyDiscovery:
             if isinstance(inner, str):
                 inner = json.loads(inner)
 
-            if not isinstance(inner, dict):
-                return {}
-
-            labels: dict[str, str] = {}
-            for key, value in inner.items():
-                if not isinstance(value, dict):
-                    continue
-                name = value.get("name")
-                if not isinstance(name, str) or not name or name == "--":
-                    continue  # unset — the schema's default/humanized name wins
-                channel_key = key.split(".", 1)[-1]  # strip "<namespace>." prefix
-                labels[channel_key] = name
         except (json.JSONDecodeError, TypeError):
             _LOGGER.debug("Failed to parse userdata_str.config for %s", did_str)
             return {}
-        else:
-            return labels
+        if not isinstance(inner, dict):
+            return {}
+        return {key: value for key, value in inner.items() if isinstance(value, dict)}
 
     # ------------------------------------------------------------------
     # Step 5: control blacklist
@@ -601,6 +618,41 @@ def _to_float(v: Any) -> float | None:
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+def _channel_labels(config: dict[str, dict]) -> dict[str, str]:
+    """Return {channel_key: user-assigned name}; an unset name reads as "--"."""
+    labels: dict[str, str] = {}
+    for key, value in config.items():
+        name = value.get("name")
+        if isinstance(name, str) and name and name != "--":
+            labels[key.split(".", 1)[-1]] = name  # strip "<namespace>." prefix
+    return labels
+
+
+def _drop_unused_channels(fields: list[FieldSpec], config: dict[str, dict]) -> list[FieldSpec]:
+    """Drop every field of a switchable channel the user never enabled in the app.
+
+    The schema lists every terminal the box has; the Renogy app shows only
+    channels with `channelEnable: true`. Unused relays can still carry a name,
+    with the flag missing (relay_1 "Automatic Switch 1", read live 2026-12-28).
+    With no switchable channel configured (or the config unreadable) everything
+    is kept. Mirrors isChannelConfigured in the sibling's
+    packages/core/src/params.ts.
+    """
+
+    def channel(f: FieldSpec) -> str:
+        return f"{f.namespace}.{f.channel_key}"
+
+    switchable = {
+        channel(f)
+        for f in fields
+        if f.writable and f.field_type == 1 and f.channel_key and f.name.endswith(".state")
+    }
+    if not switchable & config.keys():
+        return fields
+    unused = {c for c in switchable if config.get(c, {}).get("channelEnable") is not True}
+    return [f for f in fields if channel(f) not in unused]
 
 
 def _apply_labels(fields: list[FieldSpec], label_map: dict[str, str]) -> None:

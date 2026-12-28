@@ -69,3 +69,26 @@ async def test_select_translates_chinese_option_labels(
 
     await select.async_select_option("Auto")
     mock_coordinator.async_write.assert_awaited_once_with(field.sp, 1)
+
+
+async def test_select_matches_a_whole_number_sent_as_a_float(
+    hass: HomeAssistant,
+    mock_coordinator,
+) -> None:
+    """Float-typed fields arrive as 5000.0, which must still match key 5000."""
+    field = FieldSpec(
+        sp="123/charger.max_current",
+        name="max_current",
+        field_type=3,
+        ops=7,
+        options=[{"key": 3000, "value": "30 A"}, {"key": 5000, "value": "50 A"}],
+    )
+    select = RenogySelect(mock_coordinator, MOCK_BOX_DEVICE, field)
+    select.hass = hass
+    select.async_write_ha_state = MagicMock()
+
+    select._handle_telemetry(5000.0)
+    assert select.current_option == "50 A"
+
+    await select.async_select_option("30 A")
+    mock_coordinator.async_write.assert_awaited_once_with(field.sp, 3000)

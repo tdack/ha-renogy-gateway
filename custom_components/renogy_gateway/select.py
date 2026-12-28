@@ -62,7 +62,10 @@ class RenogySelect(RenogyBaseEntity, SelectEntity):
         """Return the currently selected option label."""
         if self._value is None:
             return None
-        return self._key_to_label.get(str(self._value))
+        value = self._value
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)  # float fields arrive as 5000.0; option keys are ints
+        return self._key_to_label.get(str(value))
 
     async def async_select_option(self, option: str) -> None:
         """Write the selected option's key to the field."""

@@ -135,7 +135,21 @@ A custom **MQTT-style pub/sub/RPC over WebSocket**. Frames are JSON.
 4. Send connect, receive connect-ack:
    - send `{"op":9,"data":{"did":<rtm-did>,"expiryInterval":-1,"cleanStart":true,"nodeType":4}}`
    - recv `{"op":8,"code":0,"data":{"token":"<session jwt>"}}`
-5. Server sends `ping` text frames; reply `pong`.
+5. Keep it alive: the app sends a WebSocket **ping control frame (opcode 9)**
+   every 10 s and the gateway answers with a pong — in every RTM capture, e.g.
+   35 of each over 348 s in `captures/Renogy_07-05-2026-08-58-57.har`. The
+   `ping`/`pong` *text* frames this step used to describe belong to the other
+   socket, `/api/v1/ws/msg`; none appear on `/rtm/ws`.
+
+**Idle and duplicate sessions** (dashboard production logs, 2026-12-23 to 26,
+287 closes; inferred from timing, not documented by Renogy):
+- A client that sends nothing is dropped even while telemetry is flowing. With
+  the last send ~25 s after opening, sockets died at 61 s (131 times) or
+  149–151 s (70 times). One that wrote at 160 s died at 250 s, so ordinary
+  frames count as activity — which matters on Workers, which can't send ping
+  control frames.
+- One session per RTM did: a second connect with the same did closes the first
+  about a second later.
 
 ### Connect-ack codes [confirmed]
 - `code=0` + `data.token = <device-session JWT>` — correct DID, full session
@@ -201,6 +215,10 @@ flat `{channel: label}` map** — confirmed against a real capture
   // ...
 }
 ```
+
+A channel is in use only if `channelEnable` is `true`. Unused relays can carry a
+name with the flag missing (`relay_1`: `{"name": "Automatic Switch 1",
+"icon": ..., "tankUsage": 0}`, read live 2026-12-28); the app hides those.
 
 Keys are **namespace-qualified** (`"<namespace>.<channel>"`, not bare
 `"dc_10a_1"`) — strip the namespace prefix before matching against a
@@ -383,6 +401,31 @@ deviations a client should defend against rather than assume away:
 - **Units occasionally arrive in Chinese.** `charger.max_current` reports
   unit `安培` ("Ampere") rather than `A` on at least one rig — translate
   known Chinese unit strings rather than assuming ASCII.
+- **`charger.max_current` on the RBC50D1S-G6 (pid `0010000C`) is in 0.01 A,
+  not the schema's `安培` (A).** A live op-2 read (2026-11-08) returned
+  **5000** for the unit's 50 A limit; its own REST history in
+  `captures/Renogy_11-08-2026-07-47-48.har` (`dccSummary` `maxCharAmp: 49.78`)
+  agrees. Neither `coef` (0.1 → 500 A) nor a milli prefix (5 A) explains it.
+  Unconfirmed on other products: the RCC60REGO-G2 doesn't report the field,
+  and the inverter read 0 while offline. `core` scales it per-pid
+  (`FIELD_SCALE_BY_PID`), accepts only 50/40/30/20/10 A (the user manual,
+  rev B5 §6.3, which lists the limit under the app's User battery mode), and
+  keeps it read-only on every other product. Live writes of `3500` on
+  2026-12-24 were acked `14` but did not stick: it read back `5000` and the
+  unit kept charging at 45 A. **No write has been confirmed to work yet.**
+- **`start_battery.real_current` on the same unit is in mA, not the schema's
+  `A`:** it read `54920` at 12.6 V while `real_power` read 692 W.
+  ⚠️ Writing a "corrected" `50` raw would set a 0.5 A limit.
+- **Identically-named fields can disagree in meaning across *product
+  types*, not just across namespaces on the same device.** `charger.
+  battery_type` is a genuine user setting on the MPPT/DC-DC chargers
+  (`RCC60REGO-G2`, `RBC50D1S-G6`) — but on the inverter (`RIV1230RCH-24S`,
+  pid `000F003C`) the same field reports `ops` with the write bit set and a
+  live value (`14`) outside the curated 0-5 range, while its own (Chinese)
+  `desc` says battery type on REGO-family inverters is fixed by the product,
+  "protocol setting not allowed". Curation must exclude it per-pid rather
+  than assuming one field path means the same thing on every product that
+  exposes it.
 
 ---
 

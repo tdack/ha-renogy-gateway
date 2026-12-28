@@ -29,6 +29,8 @@ RTM_URL = "wss://gateway.renogy.com/rtm/ws"
 _RPC_TIMEOUT = 10.0
 _RPC_RETRIES = 3
 _CONNECT_TIMEOUT = 10.0
+# The app's own ping cadence (PROTOCOL.md §4).
+_PING_INTERVAL = 10.0
 
 TelemetryCallback = Callable[[str, Any], None]
 
@@ -222,9 +224,23 @@ class RenogyRTM:
         finally:
             self._pending.pop(opid, None)
 
+    async def _keepalive(self) -> None:
+        """Ping on a fixed cadence, whatever the gateway is sending us.
+
+        The gateway drops a client that goes quiet, even while it streams
+        telemetry. aiohttp's `heartbeat` can't prevent that: it restarts its
+        timer on every received frame, so it only pings an idle connection.
+        """
+        with contextlib.suppress(ConnectionError):  # closing — the reader handles it
+            while self._ws is not None and not self._ws.closed:
+                await asyncio.sleep(_PING_INTERVAL)
+                if self._ws is not None:
+                    await self._ws.ping()
+
     async def _reader(self) -> None:
         """Background task that reads frames from the WebSocket."""
         assert self._ws is not None
+        keepalive = asyncio.ensure_future(self._keepalive())
         try:
             async for msg in self._ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
@@ -243,6 +259,7 @@ class RenogyRTM:
         except Exception:
             _LOGGER.exception("RTM reader error")
         finally:
+            keepalive.cancel()
             self._connected = False
             for fut in self._pending.values():
                 if not fut.done():

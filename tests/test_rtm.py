@@ -197,3 +197,23 @@ async def test_connect_accepts_an_ack_without_sop() -> None:
 async def test_connect_rejects_a_nonzero_ack_code() -> None:
     with pytest.raises(RenogyConnectionError, match="code 3"):
         await _connect_with([_ack(code=3)])
+
+
+async def test_pings_while_connected_and_stops_after(
+    rtm: RenogyRTM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gateway drops a quiet client even while telemetry streams in, and
+    aiohttp's heartbeat never fires on a busy socket — so we ping ourselves."""
+    monkeypatch.setattr("custom_components.renogy_gateway.api.rtm._PING_INTERVAL", 0.01)
+    ws = _BlockingWS()
+    ws.ping = AsyncMock()
+    rtm._ws = ws
+    rtm._reader_task = asyncio.ensure_future(rtm._reader())
+
+    await asyncio.sleep(0.05)
+    assert ws.ping.await_count >= 2
+
+    await rtm.disconnect()
+    count = ws.ping.await_count
+    await asyncio.sleep(0.03)
+    assert ws.ping.await_count == count
