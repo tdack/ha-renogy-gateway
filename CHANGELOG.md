@@ -3,6 +3,15 @@
 All notable changes to this project are documented in this file, generated
 from the tagged release history.
 
+## [0.5.6] - 2026-12-31
+
+- RIV1230RCH-24S inverter: fix two currents that were out by 1000x. The AC
+  output current showed 1100 with no unit for 1.1 A, and the battery charging
+  current showed -0.006 A for -5.8 A. History recorded before this version keeps
+  the old values, and Home Assistant may ask about the output current's unit.
+  Check any automation that uses either sensor.
+- A tank slot with no sensor connected now reads as unknown instead of 0%.
+
 ## [0.5.5] - 2026-12-28
 
 - Fix the integration staying offline until reloaded when the connection
