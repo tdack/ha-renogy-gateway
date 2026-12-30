@@ -136,6 +136,10 @@ class RenogySensor(RenogyBaseEntity, SensorEntity):
         """Return the latest telemetry value, scaled to the displayed unit."""
         if self._value is None:
             return None
+        # A tank slot with no sensor still reports 0%, which reads as an empty tank.
+        tank, is_ratio, _ = self._field.sp.rpartition(".ratio")
+        if is_ratio and self._coordinator.get_value(f"{tank}.connected") is False:
+            return None
         if self._scale == 1.0:
             return self._value
         try:

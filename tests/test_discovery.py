@@ -949,6 +949,13 @@ async def test_vehicle_input_current_is_milliamps() -> None:
     assert field.unit == "mA"
 
 
+async def test_inverter_currents_use_their_real_wire_units() -> None:
+    """Live 1100 for 1.1 A out and -5.8 for -5.8 A battery, whatever the schema says."""
+    output = await _dcdc_field("000F003C", "ac_output", "Output_Current")
+    battery = await _dcdc_field("000F003C", "charger", "charging_current")
+    assert (output.unit, battery.unit) == ("mA", "A")
+
+
 @pytest.mark.parametrize(
     ("path", "field_type", "unit"),
     [

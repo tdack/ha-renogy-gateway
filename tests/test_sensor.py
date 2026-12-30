@@ -209,3 +209,21 @@ def test_connection_type_sensor_for_metadata_only_device() -> None:
     assert sensor.entity_category == EntityCategory.DIAGNOSTIC
     assert sensor.available is True
     assert sensor.unique_id == "renogy_4646428229905819205_protocol"
+
+
+async def test_tank_without_a_sensor_is_unknown_not_empty(
+    hass: HomeAssistant,
+    mock_coordinator,
+) -> None:
+    """An unconnected tank slot still reports 0%."""
+    slot = f"{MOCK_SHUNT_DEVICE.did_str}/distribution_box.ai_2"
+    field = FieldSpec(sp=f"{slot}.ratio", name="ai_2.ratio", field_type=2, ops=6, unit="%")
+    connected = {f"{slot}.connected": False}
+    mock_coordinator.get_value = connected.get
+    sensor = RenogySensor(mock_coordinator, MOCK_SHUNT_DEVICE, field)
+    sensor.async_write_ha_state = MagicMock()
+
+    sensor._handle_telemetry(0)
+    assert sensor.native_value is None
+    connected[f"{slot}.connected"] = True
+    assert sensor.native_value == 0

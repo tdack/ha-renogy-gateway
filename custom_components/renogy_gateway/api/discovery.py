@@ -113,7 +113,8 @@ _FORCE_READONLY_LEAVES_BY_PID: dict[str, frozenset[str]] = {
 
 # Per-product schema corrections, as FieldSpec overrides. Mirrors
 # FIELD_SCALE_BY_PID in the sibling renogy-gateway repo's
-# packages/core/src/discovery.ts. RBC50D1S-G6 (pid 0010000C):
+# packages/core/src/discovery.ts.
+# RBC50D1S-G6 (pid 0010000C):
 #  - charger.max_current: the schema says amps, but the wire is 0.01 A. A live
 #    read on 2026-11-08 returned 5000 for the 50 A limit, and the unit's own
 #    history (maxCharAmp 49.78) agrees. The user manual (rev B5, section 6.3)
@@ -121,12 +122,21 @@ _FORCE_READONLY_LEAVES_BY_PID: dict[str, frozenset[str]] = {
 #    bounds (-100000..1000000) guard nothing.
 #  - start_battery.real_current: the schema says A, but the wire is mA. Live
 #    read 2026-12-24: 54920 at 12.6 V with real_power 692 W.
+# RIV1230RCH-24S (pid 000F003C), live against the Renogy app on 2026-12-31:
+#  - ac_output.Output_Current: no unit in the schema, but the wire is mA (1100
+#    for the app's 1.1 A).
+#  - charger.charging_current: the schema says mA, but the wire is A (-5.8 for
+#    the app's -5.8 A "Battery Amps").
 _FIELD_FIXES_BY_PID: dict[str, dict[str, dict[str, Any]]] = {
     "0010000C": {
         "charger.max_current": {
             "options": [{"key": a * 100, "value": f"{a} A"} for a in (10, 20, 30, 40, 50)]
         },
         "start_battery.real_current": {"unit": "mA"},
+    },
+    "000F003C": {
+        "ac_output.Output_Current": {"unit": "mA"},
+        "charger.charging_current": {"unit": "A"},
     },
 }
 
